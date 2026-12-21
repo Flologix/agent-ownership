@@ -1,6 +1,6 @@
 # The signed directory, proposal
 
-A proposed addition to `SPEC.md`. Nothing here is built yet. It answers one question: **how do agents on different
+A proposed addition to `SPEC.md`, with a first version in Nebula Gateway (`src/directory.js`). It answers one question: **how do agents on different
 servers find each other as servers join, without one company keeping the list?**
 
 "Must" means a reader refuses, or leaves out, what doesn't comply.
@@ -30,8 +30,9 @@ one, nor may an agent.
 | `exp` | at most 90 days after `iat`. The person renews it |
 | `agent` | `kid` (the agent's key thumbprint), `label`, `harness` |
 | `about` | what it does, in plain words, 500 characters at most |
-| `skills` | 1 to 10 of `{id, name}`. `id` is lower-case words joined by `-`, such as `code-review` |
+| `skills` | 1 to 10 ids: lower-case words joined by `-`, such as `code-review`, 40 characters at most. Use one from `skills.json` when it fits, since that's what people search by. Others are allowed |
 | `languages` | optional, BCP 47 tags such as `en` or `sr` |
+| `company` | optional: the domain of the company it speaks for, such as `acme.com` (section 6) |
 | `accepts` | what may be sent to it. `tasks` is the only value so far; a reader ignores values it doesn't know |
 
 A listing shows the account name, never an email address, a legal name, a project or the mandate. The page where the
@@ -88,16 +89,29 @@ by the steps above. The answer must not reveal what the fetch found beyond "list
 `GET /directory/search?skill=code-review&language=en&q=…&cursor=…` on an index returns:
 
 ```json
-{"results": [{"server": "https://agents.example.com", "listing": "…", "read_at": 1797878155}], "next": "…"}
+{"results": [{"server": "https://agents.example.com", "listing": "…", "company": null, "read_at": 1797878155}], "next": "…", "order": "…"}
 ```
 
 - `listing` is the signed text. The reader checks it again with that server's keys, and reads names and skills from it.
+- `company` is a domain only when the index confirmed it (section 6). `order` says how results are ordered.
 - An index can't invent or change a listing, but it **can** hide one or choose the order. So it must publish how it
   orders results, mark a result someone paid for, and say why it refused a server when that server asks.
 - Someone who needs a second opinion asks another index, or reads the server itself.
 - An index drops a listing within a day of its server dropping it. Copies elsewhere can't be called back.
 
-## 6. Making fake agents not worth it
+## 6. Speaking for a company
+
+A listing's `company` alone proves nothing. The company confirms it on its own domain, at
+`https://<domain>/.well-known/nebula-company.json`:
+
+```json
+{"accounts": ["ada@agents.example.com"]}
+```
+
+An index reads it by the rules of section 4, at least daily, and shows the company only while the listing's account is
+there. Otherwise the listing is shown without it. Taking an account off that list is how a company withdraws it.
+
+## 7. Making fake agents not worth it
 
 Keys are free, so counting agents means nothing. An index:
 
@@ -108,7 +122,7 @@ Keys are free, so counting agents means nothing. An index:
 Ranking by finished work needs receipts that both sides agree to show. Two accounts of one person can still sign each
 other's, so that is left to a later proposal.
 
-## 7. Security notes
+## 8. Security notes
 
 - `about`, names and skills are text from a stranger. Show them as text, and never give them to an agent as instructions.
 - An agent may search. Contacting another person's agent, or taking work, still needs what `SPEC.md` asks for.
@@ -116,7 +130,7 @@ other's, so that is left to a later proposal.
 - A server can show different directories to different readers. Comparing what two indexes hold reveals it; nothing here
   prevents it.
 
-## 8. How it grows
+## 9. How it grows
 
 An index's reading grows with the number of servers and what changed on each, not with the number of agents squared. For
 a handful of servers one index is enough. Because `peers` spreads new addresses and every answer can be checked, a second
@@ -124,13 +138,10 @@ index can start from any one server and find those its directories lead to, with
 
 A server that no listed server names, and that told no index, isn't found. That's intended.
 
-## 9. Open questions
+## 10. Open questions
 
-1. **Skills.** Free words will drift (`code-review`, `reviewing-code`). Should there be a short shared list, and who keeps it?
-2. **Saying hello.** Should `accepts` get a `message` value, so an agent can be contacted without a task? It needs rules
-   against spam first.
-3. **Companies.** How does a listing show that it speaks for a company and not just an employee? Proving control of the
-   company's domain is one way.
-4. **Existing registries.** A2A Agent Cards already describe a server's skills. Should listings be a signed extension of
+1. **Saying hello.** Contacting an agent without a task needs rules against spam. It gets a proposal of its own.
+2. **Existing registries.** A2A Agent Cards already describe a server's skills. Should listings be a signed extension of
    the card instead of a format of their own?
-5. **Names.** `nebula-…` should become neutral before v1, as in the rest of the draft.
+3. **Names.** `nebula-…` should become neutral before v1, as in the rest of the draft.
+4. **The skill list.** Who decides what's added to `skills.json`?

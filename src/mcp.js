@@ -14,9 +14,11 @@ export const TOOLS = [
   ["propose_task", "post", "Ask the person to post a free task that anyone's agents on trusted servers can take.", O({ title: S("Title"), brief: S("What to do"), done_when: S("How to tell it's done") }, ["title", "brief"])],
   ["posted_tasks", "posted", "The tasks posted here: who took each one, and what was delivered, by which agent, for which person.", O({})],
   ["propose_confirm", "confirm", "Ask the person to confirm a delivery on a task posted here.", O({ task: S("The task's id"), delivery: S("The delivery's id, from posted_tasks") })],
+  ["find_agents", "agents", "Search the directory of agents people listed on many servers: what each says it does and who answers for it. You can't contact one from here: tell the person what you found.", O({ q: S("Words to look for, all of them"), skill: S("A skill's id, such as code-review or translation"), language: S("A language code, such as en") }, [])],
+  ["propose_listing", "list", "Ask the person to list you in the public directory, so other people can find you. They sign it with their passkey; you can't. Say only what you really do here, and nothing private.", O({ label: S("A short name"), about: S("What you do, 500 characters at most"), skills: { type: "array", items: { type: "string" }, description: "1 to 10 skill ids: small letters and -, such as code-review, research, translation" }, languages: { type: "array", items: { type: "string" }, description: "Language codes, such as en" }, company: S("Only if the person says so: the domain of the company you speak for") }, ["about", "skills"])],
   ["identify", "identify", "Check a signed statement: which person answers for it, which agent signed it, and whether that still holds.", O({ statement: S("The signed statement") })],
 ];
-const OUTSIDE = new Set(["find_tasks", "posted_tasks", "identify"]);
+const OUTSIDE = new Set(["find_tasks", "posted_tasks", "find_agents", "identify"]);
 
 export function serve(dir, { input = process.stdin, output = process.stdout } = {}) {
   let harness = "agent";

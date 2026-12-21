@@ -12,6 +12,8 @@ import { join } from "node:path";
 import { Key, b64, hash, json, sha256, thumbprint, unb64 } from "./jose.js";
 import { Issuers, TYP, checkAssertion, checkSignatures, fetchJson, nowSecs, originOf, peek, readRevocations, receiptNames } from "./verify.js";
 
+import { checkResults, directory, listingShape, publicJson } from "./directory.js";
+
 export const EXTENSION = "https://flologixai.com/nebula/a2a/signed-statements/v1";
 const DAY = 86_400, FRESH = 600, MAX_SAID = 16_000, MAX_DELIVERIES = 5, MAX_BODY = 128 * 1024;
 const need = (ok, why) => { if (!ok) throw new Error(why); };
@@ -37,7 +39,8 @@ export function init(dir, { account, name, url, trust = [], publicPort = 8821, l
 }
 
 export class Gateway {
-  constructor(dir, { get = fetchJson, clock = nowSecs } = {}) {
+  constructor(dir, { get = fetchJson, find = publicJson, clock = nowSecs } = {}) {
+    this.look = find;
     this.file = join(dir, "gateway.json"); this.s = JSON.parse(readFileSync(this.file, "utf8")); this.now = clock; this.get = get;
     this.key = new Key(this.s.issuer); this.origin = this.s.config.origin; this.site = `http://localhost:${this.s.config.localPort}`;
     this.jwks = { keys: [this.key.jwk], nebula_revocations: `${this.origin}/.well-known/nebula-revocations.json` };
@@ -118,6 +121,12 @@ export class Gateway {
       this.s.taken.push({ ...t, take: signed, deliveries: [], at: this.now() }); this.save();
       return { next: this.askMandate(t) };
     }
+    if (a.what === "listing") {
+      this.s.listings = [...(this.s.listings ?? []).filter((l) => l.id !== a.claims.jti), { ...a.more, id: a.claims.jti, signed, until: a.claims.exp }]; this.save();
+      // Told to the servers this gateway trusts; they read it from its public address. One that can't is no reason to fail.
+      const told = await Promise.allSettled(this.issuers.trusted.map(async (s) => { const r = await this.get(`${s}/directory/servers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: this.origin }) }); need(r.state === "listed", plain(r.error, 200)); return s; }));
+      return { listed: a.claims.jti, told: told.filter((r) => r.status === "fulfilled").map((r) => r.value) };
+    }
     if (a.what === "link") {
       const r = await this.get(`${a.more.server}/api/gateways/link`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: a.claims.code, statement: signed }) });
       need(r.state === "waiting", `${a.more.server} said: ${plain(r.error || "no", 300)}`);
@@ -184,6 +193,25 @@ export class Gateway {
     checkSignatures(signed, this.jwks, this.now());
     const r = await this.send(origin, task, signed); t.deliveries.push(signed); this.save();
     return { delivered: true, state: r.status?.state, signed_as: `${harness} for ${this.s.config.account}@${new URL(this.origin).host}` };
+  }
+  /** Asks the person to list this agent for anyone to find (DIRECTORY.md). The same agent again replaces its listing. */
+  proposeListing({ label, about, skills, languages, company, harness }) {
+    const had = (this.s.listings ?? []).find((l) => l.harness === harness), key = had ? new Key(had.key) : Key.make(), iat = this.now();
+    const claims = { kind: "agent-listing", jti: had?.id ?? id16(), exp: iat + 89 * DAY, agent: { kid: key.kid, label: plain(label || harness, 60), harness }, about: plain(about, 501).trim(), skills, accepts: ["tasks"], ...(languages?.length ? { languages } : {}), ...(company ? { company } : {}) };
+    listingShape({ ...claims, iat }); need(this.passkey(), `make your passkey first, on ${this.site}`);
+    return this.ask("listing", claims, { title: `Let anyone find "${claims.agent.label}"`, from: "you", agent: harness, usd: 0, brief: `${claims.about}\n\nSkills: ${skills.join(", ")}${languages?.length ? `\nLanguages: ${languages.join(", ")}` : ""}${company ? `\nFor: ${company} (shown only if its own site confirms you)` : ""}\n\nAnyone can read and copy this, with your account name, ${this.s.config.account}@${new URL(this.origin).host}. You can take it down here; copies others made can't be called back.` }, { key: key.private, harness, label: claims.agent.label });
+  }
+  unlist(id) { this.s.listings = (this.s.listings ?? []).filter((l) => l.id !== id); this.save(); return {}; }
+  /** The directory's documents by path, or none without a listing: a gateway that lists no one isn't announced. */
+  directory() {
+    const now = this.now(), gone = new Set(this.s.passkeys.filter((p) => p.revoked).map((p) => p.jwk.kid)), out = (this.s.listings ?? []).filter((l) => l.until > now && !gone.has(peek(l.signed).sub));
+    const about = `${this.origin}/directory/about`; return out.length ? { ...directory(this.key, this.origin, out.map((l) => l.signed), { name: `${this.s.config.name}'s agents`, report: about, trusts: about, now }), "/directory/about": `One person's gateway, for ${this.s.config.name}.\nIt trusts the servers its person added by hand.\nTo report an agent of theirs, tell the server where you met it: it can block the account.\n` } : {};
+  }
+  /** A search on the servers this gateway trusts; each listing is checked with its own server's keys. */
+  async findAgents({ q = "", skill = "", language = "" }) {
+    const ask = new URLSearchParams({ q, skill, language }), seen = new Map(), own = { origin: this.origin, jwks: this.jwks, revoked: readRevocations(this.revocations(), this.jwks, this.origin, this.now()) };
+    await Promise.allSettled(this.issuers.trusted.map(async (s) => { const r = await this.get(`${s}/directory/search?${ask}`); for (const a of await checkResults(r.results, { get: this.look, own, now: this.now() })) if (!seen.has(`${a.server} ${a.jti}`)) seen.set(`${a.server} ${a.jti}`, { label: plain(a.agent.label, 60), harness: plain(a.agent.harness, 40), account: a.account, name: plain(a.name, 80), server: a.server, about: plain(a.about, 500), skills: a.skills, languages: a.languages, ...(a.company_confirmed ? { company: plain(a.company_confirmed, 200), company_confirmed_by: s } : {}) }); }));
+    return { agents: [...seen.values()], note: "Skills are each person's own word. Being listed isn't a recommendation." };
   }
   /** Connects this gateway to the person's account on `server`, with the code they were given there. */
   proposeLink(server, code) {
@@ -253,15 +281,17 @@ export class Gateway {
         if (req.method === "GET" && path === "/.well-known/jwks.json") return out(res, this.jwks);
         if (req.method === "GET" && path === "/.well-known/nebula-revocations.json") return out(res, this.revocations());
         if (req.method === "GET" && path === "/.well-known/agent-card.json") return out(res, this.card());
+        const d = req.method === "GET" && /directory/.test(path) && this.directory()[path];
+        if (d) return res.writeHead(200, { "content-type": path.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8", "x-content-type-options": "nosniff" }).end(d);
         if (req.method === "POST" && path === "/a2a") return out(res, await this.a2a(await body(req)));
         out(res, { error: "not found" }, 404);
       } catch { out(res, { error: "bad request" }, 400); }
     });
     const page = readFileSync(fileURLToPath(new URL("./page.html", import.meta.url)), "utf8"), host = `localhost:${this.s.config.localPort}`;
-    const agent = { link: (b) => this.proposeLink(b.server, b.code), find: () => this.find(), take: (b) => this.proposeTake(b.server, b.task, b.harness, b.why), deliver: (b) => this.deliver(b.server, b.task, b.said, b.links, b.harness), post: (b) => this.proposeTask(b), posted: () => this.posted(), confirm: (b) => this.proposeConfirm(b.task, b.delivery), identify: (b) => this.identify(b.statement),
+    const agent = { list: (b) => this.proposeListing(b), agents: (b) => this.findAgents(b), link: (b) => this.proposeLink(b.server, b.code), find: () => this.find(), take: (b) => this.proposeTake(b.server, b.task, b.harness, b.why), deliver: (b) => this.deliver(b.server, b.task, b.said, b.links, b.harness), post: (b) => this.proposeTask(b), posted: () => this.posted(), confirm: (b) => this.proposeConfirm(b.task, b.delivery), identify: (b) => this.identify(b.statement),
       approval: (b) => { const a = this.s.approvals.find((x) => x.id === b.id); need(a, "no such approval"); return { state: a.state, why: a.why, result: a.result }; },
       me: () => ({ person: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, server: this.origin, passkey: !!this.passkey(), trusts: this.issuers.trusted, taken: this.s.taken.map(({ server, task, title, deliveries }) => ({ server, task, title, deliveries: deliveries.length })) }) };
-    const person = { state: () => ({ name: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, passkey: !!this.passkey(), waiting: this.s.approvals.filter((a) => a.state === "waiting").map(({ id, what, show }) => ({ id, what, show })), mandates: this.s.mandates.map(({ id, label, server, task, until, revoked }) => ({ id, label, server, task, until, revoked })) }),
+    const person = { unlist: (b) => this.unlist(b.id), state: () => ({ listings: (this.s.listings ?? []).map(({ id, label, until }) => ({ id, label, until })), name: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, passkey: !!this.passkey(), waiting: this.s.approvals.filter((a) => a.state === "waiting").map(({ id, what, show }) => ({ id, what, show })), mandates: this.s.mandates.map(({ id, label, server, task, until, revoked }) => ({ id, label, server, task, until, revoked })) }),
       "register-options": () => ({ challenge: this.challenge({ what: "register" }), account: this.s.config.account, name: this.s.config.name }), register: (b) => this.register(b), options: (b) => this.options(b.id), approve: (b) => this.approve(b.id, b), reject: (b) => this.reject(b.id), revoke: (b) => this.revoke(b.id) };
     const local = createServer(async (req, res) => {
       try {

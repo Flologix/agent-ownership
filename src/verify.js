@@ -6,13 +6,14 @@ import { b64, checkJws, hash, json, readJws, sha256, unb64 } from "./jose.js";
 export const TYP = {
   credential: "nebula-credential+jwt", statement: "nebula-statement+jwt", agent: "nebula-agent-statement+jwt",
   passkey: "nebula-passkey-statement", revocations: "nebula-revocations+jwt",
-  receipt: "nebula-receipt+jwt",
+  receipt: "nebula-receipt+jwt", directory: "nebula-directory+jwt",
 };
 /** What only a person can sign, whatever a mandate says. */
-export const PERSONS_OWN = ["job-offer", "job-widen", "job-accept", "job-done", "mandate"];
-const SKEW = 300, DAY = 86_400, MAX_DOC = 1024 * 1024;
+export const PERSONS_OWN = ["job-offer", "job-widen", "job-accept", "job-done", "mandate", "agent-listing"];
+const DAY = 86_400;
+export const SKEW = 300, MAX_DOC = 1024 * 1024;
 export const nowSecs = () => Math.floor(Date.now() / 1000);
-const need = (ok, why) => { if (!ok) throw new Error(why); };
+export const need = (ok, why) => { if (!ok) throw new Error(why); };
 
 export function originOf(raw) { try { const o = new URL(raw).origin; return o === "null" ? undefined : o; } catch { return undefined; } }
 

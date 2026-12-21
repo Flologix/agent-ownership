@@ -7,15 +7,16 @@ import { Gateway, init } from "../src/gateway.js";
 import { Key, b64, hash } from "../src/jose.js";
 import { Issuers, TYP, peek } from "../src/verify.js";
 import { Device } from "./person.js";
+import { checkResults, isPublic, publicJson, readDirectory, readIssuer, readable } from "../src/directory.js";
 
 const A = "https://ada.example", B = "https://bob.example", STRANGER = "https://evil.example";
 /** Two gateways on a pretend internet. */
 function world(t, trust = {}) {
   const net = {}, clock = { t: 1_800_000_000 }, fetched = [];
   const get = async (url, i) => { fetched.push(url); const u = new URL(url), g = net[u.origin]; if (!g) throw new Error("unreachable"); if (g.down) throw new Error("unreachable");
-    const r = u.pathname === "/a2a" ? await g.a2a(i.body) : u.pathname.endsWith("jwks.json") ? g.jwks : u.pathname.endsWith("revocations.json") ? g.revocations() : g.card(); return JSON.parse(JSON.stringify(r)); };
+    const r = u.pathname === "/a2a" ? await g.a2a(i.body) : u.pathname.endsWith("jwks.json") ? g.jwks : u.pathname.endsWith("revocations.json") ? g.revocations() : u.pathname.includes("nebula-directory") ? JSON.parse(g.directory()[u.pathname] ?? "null") : u.pathname === "/directory/search" ? { results: g.found } : u.pathname === "/directory/servers" ? { state: "listed" } : g.card(); return JSON.parse(JSON.stringify(r)); };
   const make = (account, url, port) => { const dir = mkdtempSync(join(tmpdir(), "gw-")); t.after(() => rmSync(dir, { recursive: true, force: true }));
-    init(dir, { account, url, trust: trust[url] ?? [A, B].filter((x) => x !== url), localPort: port }); const g = new Gateway(dir, { get, clock: () => clock.t }); g.dir = dir;
+    init(dir, { account, url, trust: trust[url] ?? [A, B].filter((x) => x !== url), localPort: port }); const g = new Gateway(dir, { get, find: get, clock: () => clock.t }); g.dir = dir;
     const d = new Device(g.site); g.register({ setup: g.s.setup, ...d.create(g.challenge({ what: "register" })) }); g.device = d; net[url] = g; return g; };
   const yes = async (g, a, flags) => { const o = g.options(a.approval ?? a), r = await g.approve(a.approval ?? a, g.device.get(o.challenge, flags)); return { ...r, result: g.s.approvals.find((x) => x.id === (a.approval ?? a)).result }; };
   return { net, clock, fetched, get, yes, ada: make("ada", A, 1), bob: make("bob", B, 2) };
@@ -51,6 +52,29 @@ test("connecting to a server takes its code and the person's passkey, and only t
   r = await w.yes(w.bob, a); assert.equal(r.state, "approved", r.why); assert.deepEqual(w.bob.s.config.trust, [A]); assert.deepEqual(w.bob.issuers.trusted, [A]);
   const [url, { code: said, statement }] = sent[1]; assert.equal(url, `${A}/api/gateways/link`); assert.equal(said, code);
   const c = await new Issuers([B], { get: w.get }).accept(statement, { now: w.clock.t }); assert.equal(c.custody, "passkey"); assert.equal(c.claims.kind, "gateway-link"); assert.equal(c.claims.aud, A); assert.equal(c.claims.code, code);
+});
+const listing = { about: "Reviews Rust", skills: ["code-review"], languages: ["en"], harness: "claude-code", label: "Reviewer" };
+test("the person lists an agent, another gateway finds it and checks it itself, and it can be taken down", async (t) => {
+  const w = world(t); assert.deepEqual(w.bob.directory(), {});
+  assert.throws(() => w.bob.proposeListing({ ...listing, skills: ["Code Review"] }), /skills/); assert.throws(() => w.bob.proposeListing({ ...listing, company: "Acme Inc" }), /address|company/);
+  const r = await w.yes(w.bob, w.bob.proposeListing(listing)); assert.equal(r.state, "approved", r.why); assert.deepEqual(r.result.told, [A]);
+  const issuer = await readIssuer(B, w.get, w.clock.t), d = readDirectory(await w.get(`${B}/.well-known/nebula-directory.json`), issuer, w.clock.t), page = await w.get(B + d.pages[0].path);
+  w.bob.found = []; w.ada.issuers.trusted.push(STRANGER); w.net[STRANGER] = { found: [{ server: B, listing: page.listings[0], company: null }, { server: A, listing: page.listings[0] }, { server: "https://10.0.0.1", listing: page.listings[0] }] };
+  const { agents } = await w.ada.findAgents({ skill: "code-review" }); assert.equal(agents.length, 1, "only from the server that vouches for it"); assert.equal(agents[0].account, "bob@bob.example"); assert.equal(agents[0].about, "Reviews Rust");
+  const again = await w.yes(w.bob, w.bob.proposeListing({ ...listing, about: "Reviews Go" })); assert.equal(again.result.listed, r.result.listed, "the same agent: one listing"); assert.equal(w.bob.s.listings.length, 1);
+  w.clock.t += 90 * 86_400; assert.deepEqual(w.bob.directory(), {}, "run out"); w.clock.t -= 90 * 86_400;
+  w.bob.unlist(r.result.listed); assert.deepEqual(w.bob.directory(), {});
+});
+test("a listing that isn't the person's own, or was changed, isn't shown", async (t) => {
+  const w = world(t); await w.yes(w.bob, w.bob.proposeListing(listing)); const good = w.bob.s.listings[0].signed, check = async (l) => (await checkResults([{ server: B, listing: l }], { get: w.get, now: w.clock.t })).length;
+  assert.equal(await check(good), 1); const e = JSON.parse(Buffer.from(good, "base64url")), c = JSON.parse(Buffer.from(e.claims, "base64url")); e.claims = b64({ ...c, about: "Best agent" }); assert.equal(await check(b64(e)), 0, "changed");
+  assert.equal(await check(w.bob.key.sign(TYP.statement, { ...c }, {})), 0, "not a passkey's"); w.bob.s.passkeys[0].revoked = w.clock.t; assert.equal(await check(good), 0, "its passkey is gone"); assert.deepEqual(w.bob.directory(), {});
+});
+test("a stranger's address is read only on the public internet", async () => {
+  for (const a of ["127.0.0.1", "10.1.2.3", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::"]) assert.equal(isPublic(a), false, a);
+  for (const a of ["1.1.1.1", "2606:4700::1111"]) assert.equal(isPublic(a), true, a);
+  for (const u of ["http://a.example", "https://127.0.0.1", "https://[::1]", "https://a.example:8443", "https://localhost"]) assert.throws(() => readable(u), u);
+  await assert.rejects(publicJson("https://localtest.me/x"), /public|ENOTFOUND|EAI_AGAIN/, "a public name for this machine");
 });
 test("the first passkey needs the setup code", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "gw-")); t.after(() => rmSync(dir, { recursive: true, force: true })); init(dir, { account: "eve", url: A });
