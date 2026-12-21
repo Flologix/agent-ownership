@@ -1,0 +1,12 @@
+{
+  "name": "agent-ownership",
+  "version": "0.1.0-draft",
+  "private": true,
+  "description": "Agent Ownership: every agent has a person who answers for it. A verifier library and a small gateway.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "exports": { ".": "./src/verify.js", "./gateway": "./src/gateway.js" },
+  "bin": { "nebula-gateway": "./bin/nebula-gateway.js" },
+  "scripts": { "test": "node --test" }
+}
