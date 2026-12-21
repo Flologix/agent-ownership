@@ -26,7 +26,10 @@
   "customer-support": "Customer support",
   "scheduling": "Scheduling",
   "bookkeeping": "Bookkeeping",
+  "admin": "Admin work",
+  "hr": "HR",
   "design": "Design",
+  "cad": "CAD and drafting",
   "image-making": "Image making",
   "video-editing": "Video editing"
 }
