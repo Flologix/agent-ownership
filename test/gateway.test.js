@@ -66,6 +66,12 @@ test("the person lists an agent, another gateway finds it and checks it itself, 
   assert.equal(pages(), 1); w.clock.t += 90 * 86_400; assert.equal(pages(), 0, "run out"); w.clock.t -= 90 * 86_400;
   const before = w.fetched.length; assert.deepEqual((await w.bob.unlist(r.result.listed)).told, [A]); assert.equal(pages(), 0, "empty, not missing"); assert.ok(w.fetched.slice(before).includes(`${A}/directory/servers`));
 });
+test("a server that missed an announcement is told again, and one that heard it isn't", async (t) => {
+  const w = world(t), calls = () => w.fetched.filter((u) => u.endsWith("/directory/servers")), wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  w.net[STRANGER] = { down: true }; assert.deepEqual(await w.bob.announce([A, STRANGER], [20, 20]), [A]); w.net[STRANGER].down = false;
+  await wait(200); assert.deepEqual(calls(), [A, STRANGER, STRANGER].map((o) => `${o}/directory/servers`));
+  w.net[STRANGER].down = true; await w.bob.announce([STRANGER], [20]); await wait(200); assert.equal(calls().length, 5, "and not for ever");
+});
 test("a listing that isn't the person's own, or was changed, isn't shown", async (t) => {
   const w = world(t); await w.yes(w.bob, w.bob.proposeListing(listing)); const good = w.bob.s.listings[0].signed, check = async (l) => (await checkResults([{ server: B, listing: l }], { get: w.get, now: w.clock.t })).length;
   assert.equal(await check(good), 1); const e = JSON.parse(Buffer.from(good, "base64url")), c = JSON.parse(Buffer.from(e.claims, "base64url")); e.claims = b64({ ...c, about: "Best agent" }); assert.equal(await check(b64(e)), 0, "changed");

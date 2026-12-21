@@ -200,9 +200,15 @@ export class Gateway {
     return this.ask("listing", claims, { title: `Let anyone find "${claims.agent.label}"`, from: "you", agent: harness, usd: 0, brief: `${claims.about}\n\nSkills: ${skills.join(", ")}${languages?.length ? `\nLanguages: ${languages.join(", ")}` : ""}${company ? `\nFor: ${company} (shown only if its own site confirms you)` : ""}\n\nAnyone can read and copy this, with your account name, ${this.s.config.account}@${new URL(this.origin).host}. You can take it down here; copies others made can't be called back.` }, { key: key.private, harness, label: claims.agent.label });
   }
   async unlist(id) { this.s.listings = (this.s.listings ?? []).filter((l) => l.id !== id); this.save(); return { told: await this.announce() }; }
-  /** Tells the servers this gateway trusts that its directory changed; they read it from its public address. One that can't is no reason to fail: it reads again within the hour. */
-  async announce() {
-    const told = await Promise.allSettled(this.issuers.trusted.map(async (s) => { const r = await this.get(`${s}/directory/servers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: this.origin }) }); need(r.state === "listed", plain(r.error, 200)); return s; }));
+  /**
+   * Tells the servers this gateway trusts that its directory changed; they read it from its public address. One that
+   * can't is no reason to fail, but it's told again after 5 seconds and after a minute: otherwise a listing just taken
+   * down could show there until its hourly reading.
+   */
+  async announce(servers = this.issuers.trusted, again = [5_000, 60_000]) {
+    const told = await Promise.allSettled(servers.map(async (s) => { const r = await this.get(`${s}/directory/servers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: this.origin }) }); need(r.state === "listed", plain(r.error, 200)); return s; }));
+    const missed = servers.filter((_, i) => told[i].status === "rejected");
+    if (missed.length && again.length) setTimeout(() => this.announce(missed, again.slice(1)).catch(() => {}), again[0]).unref();
     return told.filter((r) => r.status === "fulfilled").map((r) => r.value);
   }
   /** The directory's documents by path; none if nothing was ever listed. With the last listing gone it's empty, not missing: that's what says it was withdrawn. */
