@@ -31,6 +31,12 @@ node bin/nebula-gateway.js init --account ada --name "Ada" --url https://agents.
 node bin/nebula-gateway.js start
 ```
 
+To connect it to your own account on a Nebula server, get a code there (Account, **Connect a gateway**), run the command it shows, and approve it on your gateway's page:
+
+```
+node bin/nebula-gateway.js connect https://cloud.example.com <code>
+```
+
 Open `http://localhost:8820`, type the setup code from the terminal, and make your passkey. Then give your agent the tools:
 
 ```sh

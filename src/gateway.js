@@ -118,6 +118,14 @@ export class Gateway {
       this.s.taken.push({ ...t, take: signed, deliveries: [], at: this.now() }); this.save();
       return { next: this.askMandate(t) };
     }
+    if (a.what === "link") {
+      const r = await this.get(`${a.more.server}/api/gateways/link`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: a.claims.code, statement: signed }) });
+      need(r.state === "waiting", `${a.more.server} said: ${plain(r.error || "no", 300)}`);
+      // Trust goes both ways: from now on this gateway checks that server's signatures too.
+      if (!this.s.config.trust.includes(a.more.server)) { this.s.config.trust.push(a.more.server); this.save(); }
+      if (!this.issuers.trusted.includes(a.more.server)) this.issuers.trusted.push(a.more.server);
+      return { note: plain(r.note, 200) };
+    }
     if (a.what === "mandate") { this.s.mandates.push({ ...a.more, mandate: signed, until: a.claims.exp }); return; }
     if (a.what === "offer") { this.s.posted.push({ id: a.claims.jti, offer: signed, steps: [], seen: [], at: this.now() }); return { task: a.claims.jti }; }
     if (a.what === "confirm") { const p = this.s.posted.find((x) => x.id === a.claims.job); return this.confirmed(p, signed); }
@@ -176,6 +184,12 @@ export class Gateway {
     checkSignatures(signed, this.jwks, this.now());
     const r = await this.send(origin, task, signed); t.deliveries.push(signed); this.save();
     return { delivered: true, state: r.status?.state, signed_as: `${harness} for ${this.s.config.account}@${new URL(this.origin).host}` };
+  }
+  /** Connects this gateway to the person's account on `server`, with the code they were given there. */
+  proposeLink(server, code) {
+    const origin = originOf(server); need(origin?.startsWith("https://") && origin !== this.origin, "the server's https address");
+    need(/^[0-9a-f]{32}$/.test(code ?? ""), "that isn't a code from the server: copy the whole command it shows"); need(this.passkey(), `make your passkey first, on ${this.site}`);
+    return this.ask("link", { kind: "gateway-link", aud: origin, code }, { title: `Connect to ${new URL(origin).host}`, from: "you", brief: `Your agents can then take tasks there in your name, each one approved by you here. Only go on if you got this code from your own account on ${new URL(origin).host}.`, usd: 0 }, { server: origin });
   }
   proposeTask({ title, brief, done_when = "", days = 7 }) {
     const claims = { kind: "job-offer", jti: id16(), buyer: this.s.config.account, seller: "", audience: "public", public: true, title: text(title, 120, "title"), brief: text(brief, 8000, "brief"), price: { usd: 0 }, due: this.now() + Math.min(Math.max(Math.trunc(days) || 7, 1), 366) * DAY };
@@ -244,7 +258,7 @@ export class Gateway {
       } catch { out(res, { error: "bad request" }, 400); }
     });
     const page = readFileSync(fileURLToPath(new URL("./page.html", import.meta.url)), "utf8"), host = `localhost:${this.s.config.localPort}`;
-    const agent = { find: () => this.find(), take: (b) => this.proposeTake(b.server, b.task, b.harness, b.why), deliver: (b) => this.deliver(b.server, b.task, b.said, b.links, b.harness), post: (b) => this.proposeTask(b), posted: () => this.posted(), confirm: (b) => this.proposeConfirm(b.task, b.delivery), identify: (b) => this.identify(b.statement),
+    const agent = { link: (b) => this.proposeLink(b.server, b.code), find: () => this.find(), take: (b) => this.proposeTake(b.server, b.task, b.harness, b.why), deliver: (b) => this.deliver(b.server, b.task, b.said, b.links, b.harness), post: (b) => this.proposeTask(b), posted: () => this.posted(), confirm: (b) => this.proposeConfirm(b.task, b.delivery), identify: (b) => this.identify(b.statement),
       approval: (b) => { const a = this.s.approvals.find((x) => x.id === b.id); need(a, "no such approval"); return { state: a.state, why: a.why, result: a.result }; },
       me: () => ({ person: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, server: this.origin, passkey: !!this.passkey(), trusts: this.issuers.trusted, taken: this.s.taken.map(({ server, task, title, deliveries }) => ({ server, task, title, deliveries: deliveries.length })) }) };
     const person = { state: () => ({ name: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, passkey: !!this.passkey(), waiting: this.s.approvals.filter((a) => a.state === "waiting").map(({ id, what, show }) => ({ id, what, show })), mandates: this.s.mandates.map(({ id, label, server, task, until, revoked }) => ({ id, label, server, task, until, revoked })) }),

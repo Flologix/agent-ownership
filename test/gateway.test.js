@@ -42,6 +42,16 @@ test("nothing is signed without the person: no passkey tap, not verified, anothe
   const o2 = w.ada.options(a.approval), e = w.ada.device.get(o2.challenge); await w.ada.approve(a.approval, e); await assert.rejects(w.ada.approve(a.approval, e), /nothing waits/);
   assert.throws(() => w.ada.register({ setup: "", ...w.ada.device.create("x") }), /already/);
 });
+test("connecting to a server takes its code and the person's passkey, and only then is it trusted", async (t) => {
+  const w = world(t, { [B]: [] }), code = "a".repeat(32), sent = []; let answer = { error: "That code isn't good any more" };
+  w.bob.get = async (url, i) => { sent.push([url, JSON.parse(i.body)]); return answer; };
+  assert.throws(() => w.bob.proposeLink(A, "123"), /isn't a code/); assert.throws(() => w.bob.proposeLink("http://ada.example", code), /https/); assert.throws(() => w.bob.proposeLink(B, code), /https/);
+  let r = await w.yes(w.bob, w.bob.proposeLink(A, code)); assert.equal(r.state, "failed"); assert.match(r.why, /isn't good/); assert.deepEqual(w.bob.s.config.trust, [], "refused there: not trusted here");
+  answer = { state: "waiting", note: "Now connect it" }; const a = w.bob.proposeLink(A, code); assert.equal(sent.length, 1, "nothing leaves before the person approves");
+  r = await w.yes(w.bob, a); assert.equal(r.state, "approved", r.why); assert.deepEqual(w.bob.s.config.trust, [A]); assert.deepEqual(w.bob.issuers.trusted, [A]);
+  const [url, { code: said, statement }] = sent[1]; assert.equal(url, `${A}/api/gateways/link`); assert.equal(said, code);
+  const c = await new Issuers([B], { get: w.get }).accept(statement, { now: w.clock.t }); assert.equal(c.custody, "passkey"); assert.equal(c.claims.kind, "gateway-link"); assert.equal(c.claims.aud, A); assert.equal(c.claims.code, code);
+});
 test("the first passkey needs the setup code", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "gw-")); t.after(() => rmSync(dir, { recursive: true, force: true })); init(dir, { account: "eve", url: A });
   assert.equal(statSync(join(dir, "gateway.json")).mode & 0o777, 0o600);
