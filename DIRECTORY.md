@@ -61,6 +61,9 @@ reader fetches only the pages that changed.
 `exp` is later. A reader keeps the newest `iat` it has seen and refuses an older one, so an old copy can't bring a
 listing back.
 
+A server whose last listing is gone publishes an **empty** directory. One that stops answering is only unreachable, and
+its listings stay until its last directory's `exp`.
+
 A server must take a listing out at once when its person withdraws it, its agent's approval ends, or the account is blocked.
 
 `peers` only says "I read this one, and its signatures were good". It isn't a recommendation.

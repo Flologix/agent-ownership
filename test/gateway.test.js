@@ -62,13 +62,14 @@ test("the person lists an agent, another gateway finds it and checks it itself, 
   w.bob.found = []; w.ada.issuers.trusted.push(STRANGER); w.net[STRANGER] = { found: [{ server: B, listing: page.listings[0], company: null }, { server: A, listing: page.listings[0] }, { server: "https://10.0.0.1", listing: page.listings[0] }] };
   const { agents } = await w.ada.findAgents({ skill: "code-review" }); assert.equal(agents.length, 1, "only from the server that vouches for it"); assert.equal(agents[0].account, "bob@bob.example"); assert.equal(agents[0].about, "Reviews Rust");
   const again = await w.yes(w.bob, w.bob.proposeListing({ ...listing, about: "Reviews Go" })); assert.equal(again.result.listed, r.result.listed, "the same agent: one listing"); assert.equal(w.bob.s.listings.length, 1);
-  w.clock.t += 90 * 86_400; assert.deepEqual(w.bob.directory(), {}, "run out"); w.clock.t -= 90 * 86_400;
-  w.bob.unlist(r.result.listed); assert.deepEqual(w.bob.directory(), {});
+  const pages = () => readDirectory(JSON.parse(w.bob.directory()["/.well-known/nebula-directory.json"]), { ...issuer }, w.clock.t).pages.length;
+  assert.equal(pages(), 1); w.clock.t += 90 * 86_400; assert.equal(pages(), 0, "run out"); w.clock.t -= 90 * 86_400;
+  const before = w.fetched.length; assert.deepEqual((await w.bob.unlist(r.result.listed)).told, [A]); assert.equal(pages(), 0, "empty, not missing"); assert.ok(w.fetched.slice(before).includes(`${A}/directory/servers`));
 });
 test("a listing that isn't the person's own, or was changed, isn't shown", async (t) => {
   const w = world(t); await w.yes(w.bob, w.bob.proposeListing(listing)); const good = w.bob.s.listings[0].signed, check = async (l) => (await checkResults([{ server: B, listing: l }], { get: w.get, now: w.clock.t })).length;
   assert.equal(await check(good), 1); const e = JSON.parse(Buffer.from(good, "base64url")), c = JSON.parse(Buffer.from(e.claims, "base64url")); e.claims = b64({ ...c, about: "Best agent" }); assert.equal(await check(b64(e)), 0, "changed");
-  assert.equal(await check(w.bob.key.sign(TYP.statement, { ...c }, {})), 0, "not a passkey's"); w.bob.s.passkeys[0].revoked = w.clock.t; assert.equal(await check(good), 0, "its passkey is gone"); assert.deepEqual(w.bob.directory(), {});
+  assert.equal(await check(w.bob.key.sign(TYP.statement, { ...c }, {})), 0, "not a passkey's"); w.bob.s.passkeys[0].revoked = w.clock.t; assert.equal(await check(good), 0, "its passkey is gone"); assert.equal(Object.keys(w.bob.directory()).filter((p) => p.includes("nebula-directory/")).length, 0);
 });
 test("a stranger's address is read only on the public internet", async () => {
   for (const a of ["127.0.0.1", "10.1.2.3", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::"]) assert.equal(isPublic(a), false, a);

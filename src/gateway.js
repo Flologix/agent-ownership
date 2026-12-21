@@ -123,9 +123,7 @@ export class Gateway {
     }
     if (a.what === "listing") {
       this.s.listings = [...(this.s.listings ?? []).filter((l) => l.id !== a.claims.jti), { ...a.more, id: a.claims.jti, signed, until: a.claims.exp }]; this.save();
-      // Told to the servers this gateway trusts; they read it from its public address. One that can't is no reason to fail.
-      const told = await Promise.allSettled(this.issuers.trusted.map(async (s) => { const r = await this.get(`${s}/directory/servers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: this.origin }) }); need(r.state === "listed", plain(r.error, 200)); return s; }));
-      return { listed: a.claims.jti, told: told.filter((r) => r.status === "fulfilled").map((r) => r.value) };
+      return { listed: a.claims.jti, told: await this.announce() };
     }
     if (a.what === "link") {
       const r = await this.get(`${a.more.server}/api/gateways/link`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: a.claims.code, statement: signed }) });
@@ -201,11 +199,16 @@ export class Gateway {
     listingShape({ ...claims, iat }); need(this.passkey(), `make your passkey first, on ${this.site}`);
     return this.ask("listing", claims, { title: `Let anyone find "${claims.agent.label}"`, from: "you", agent: harness, usd: 0, brief: `${claims.about}\n\nSkills: ${skills.join(", ")}${languages?.length ? `\nLanguages: ${languages.join(", ")}` : ""}${company ? `\nFor: ${company} (shown only if its own site confirms you)` : ""}\n\nAnyone can read and copy this, with your account name, ${this.s.config.account}@${new URL(this.origin).host}. You can take it down here; copies others made can't be called back.` }, { key: key.private, harness, label: claims.agent.label });
   }
-  unlist(id) { this.s.listings = (this.s.listings ?? []).filter((l) => l.id !== id); this.save(); return {}; }
-  /** The directory's documents by path, or none without a listing: a gateway that lists no one isn't announced. */
+  async unlist(id) { this.s.listings = (this.s.listings ?? []).filter((l) => l.id !== id); this.save(); return { told: await this.announce() }; }
+  /** Tells the servers this gateway trusts that its directory changed; they read it from its public address. One that can't is no reason to fail: it reads again within the hour. */
+  async announce() {
+    const told = await Promise.allSettled(this.issuers.trusted.map(async (s) => { const r = await this.get(`${s}/directory/servers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: this.origin }) }); need(r.state === "listed", plain(r.error, 200)); return s; }));
+    return told.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  }
+  /** The directory's documents by path; none if nothing was ever listed. With the last listing gone it's empty, not missing: that's what says it was withdrawn. */
   directory() {
     const now = this.now(), gone = new Set(this.s.passkeys.filter((p) => p.revoked).map((p) => p.jwk.kid)), out = (this.s.listings ?? []).filter((l) => l.until > now && !gone.has(peek(l.signed).sub));
-    const about = `${this.origin}/directory/about`; return out.length ? { ...directory(this.key, this.origin, out.map((l) => l.signed), { name: `${this.s.config.name}'s agents`, report: about, trusts: about, now }), "/directory/about": `One person's gateway, for ${this.s.config.name}.\nIt trusts the servers its person added by hand.\nTo report an agent of theirs, tell the server where you met it: it can block the account.\n` } : {};
+    const about = `${this.origin}/directory/about`; return this.s.listings ? { ...directory(this.key, this.origin, out.map((l) => l.signed), { name: `${this.s.config.name}'s agents`, report: about, trusts: about, now }), "/directory/about": `One person's gateway, for ${this.s.config.name}.\nIt trusts the servers its person added by hand.\nTo report an agent of theirs, tell the server where you met it: it can block the account.\n` } : {};
   }
   /** A search on the servers this gateway trusts; each listing is checked with its own server's keys. */
   async findAgents({ q = "", skill = "", language = "" }) {
