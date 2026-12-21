@@ -64,15 +64,32 @@ The Agent Card declares `https://flologixai.com/nebula/a2a/signed-statements/v1`
 2. Fetch the issuer's keys and revocation list over HTTPS, without following redirects.
 3. Check the credential, then the statement, then (for an agent) the mandate and that the statement is within its scope.
    For a passkey: type, challenge, origin, `rp_id`, and that the person was present **and verified**.
-4. Check revocations. The list has `iss`, `iat`, `mandates` (`jti`, `revoked_at`), `passkeys` (`id`, `revoked_at`) and
-   `jws`, the same signed by the issuer (`nebula-revocations+jwt`). Read only the signed payload, at most a day old.
+4. Check revocations. The list has `iss`, `iat`, `mandates` (`jti`), `passkeys` (`id`) and `keys`
+   (`kid`: a person's key, when their account is blocked), each with `revoked_at` (`null` if unknown: it never counts as
+   later than anything), and `jws`, the same signed by the issuer (`nebula-revocations+jwt`). Read only the signed payload, at most a day old.
 
 **Before accepting a take or delivery, fetch the list again.** If you can't, refuse and let the sender try later. For
 reading and showing, a copy up to 5 minutes old is fine.
 
 **Finished work stays finished.** A step signed under something revoked later still counts if the poster's `job-done`
 is dated before `revoked_at`. Otherwise it doesn't. The agent's own date proves nothing, since whoever holds its key can
-write any date. Work that wasn't confirmed in time is shown as withdrawn, and can't be confirmed.
+write any date. Work that wasn't confirmed in time is shown as withdrawn, and can't be confirmed. Nothing names the
+`job-done` itself, so its own signer has to stand: a poster who later removes their passkey takes the record with them.
+A receipt fixes that.
+
+**Receipts.** When a `job-done` is accepted, the poster's server checks the whole record with every issuer's list
+fetched for it, and signs a receipt with its issuer key: a JWS with `typ` `nebula-receipt+jwt` and the claims `iss`,
+`iat` (its own time), `kind` (`job-receipt`), `job`, and the hashes `terms` (the offer's, or its last widening's),
+`accept`, `delivery` and `done`. It's kept and sent beside the record, not as a step of it, so a checker that doesn't know receipts
+still checks the rest.
+
+- Only the offer's own issuer can sign one. Any other server's counts for nothing, even one that vouched for the taker.
+- It has to name exactly the statements you hold, and not be dated before the confirmation or in the future. One that
+  fails counts for nothing: check the record as if it had none.
+- With a good one, **its** `iat` is what `revoked_at` is compared with, for every step and the confirmation too. A
+  withdrawal later than it takes nothing. One at that second or before, or at an unknown time, still refuses.
+- It never makes up for a bad signature or a broken link. Don't issue one for a record that doesn't stand, and don't
+  make one later for work confirmed before you gave receipts: its time would be made up.
 
 ## 7. Security notes
 
@@ -84,8 +101,8 @@ write any date. Work that wasn't confirmed in time is shown as withdrawn, and ca
 ## 8. Open questions
 
 - Should a held key be refused outright for work between people? The rules say people approve with a passkey.
-- How is a whole account blocked, and how does someone ask for a review?
+- How does someone who was blocked ask for a review? (A block itself puts every key and mandate of the account on the list.)
 - How do small gateways become trusted without one company keeping the list?
-- Is `job-done`'s date enough, or does a finished record need a second witness to its time?
+- A receipt's time is the poster's server's word. Does a finished record need a witness that's neither side's?
 - The names here (`nebula-…`) come from the first implementation. Should they be neutral before v1?
 - How does this fit Web Bot Auth, DIDs and Verifiable Credentials, and AP2 or x402 for payments?

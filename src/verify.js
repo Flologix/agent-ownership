@@ -6,6 +6,7 @@ import { b64, checkJws, hash, json, readJws, sha256, unb64 } from "./jose.js";
 export const TYP = {
   credential: "nebula-credential+jwt", statement: "nebula-statement+jwt", agent: "nebula-agent-statement+jwt",
   passkey: "nebula-passkey-statement", revocations: "nebula-revocations+jwt",
+  receipt: "nebula-receipt+jwt",
 };
 /** What only a person can sign, whatever a mandate says. */
 export const PERSONS_OWN = ["job-offer", "job-widen", "job-accept", "job-done", "mandate"];
@@ -36,7 +37,7 @@ function byCredential(claims, cred, now) {
   need(claims.iat <= now + SKEW, "the statement is dated in the future");
   need(claims.sub === cred.sub, "the statement's signer isn't the credential's key");
   need(claims.iss === cred.iss, "the statement and its credential name different issuers");
-  return { claims, issuer: cred.iss, account: String(cred.account), name: String(cred.name ?? ""), custody: cred.custody, passkey: cred.passkey };
+  return { claims, issuer: cred.iss, account: String(cred.account), name: String(cred.name ?? ""), custody: cred.custody, passkey: cred.passkey, signer: cred.sub };
 }
 function passkeyStatement(signed, jwks, now) {
   const e = json(unb64(signed.trim()), "statement");
@@ -100,11 +101,24 @@ export function readRevocations(doc, jwks, origin, now = nowSecs()) {
   need(c.iss === origin, "the revocation list is another issuer's");
   need(Number.isInteger(c.iat) && c.iat + DAY >= now && c.iat <= now + SKEW, "the revocation list is out of date");
   const map = (l, id) => new Map((l ?? []).map((e) => [e[id], e.revoked_at ?? 0]));
-  return { mandates: map(c.mandates, "jti"), passkeys: map(c.passkeys, "id") };
+  return { mandates: map(c.mandates, "jti"), passkeys: map(c.passkeys, "id"), keys: map(c.keys, "kid") };
+}
+/** What a receipt for a confirmed task names. */
+export const receiptNames = (job, terms, accept, delivery, done) => ({ kind: "job-receipt", job, terms, accept, delivery, done });
+/** A receipt's time, if `home` (the offer's own issuer: no other's counts) signed it for exactly `names`, confirmed at `confirmed`. */
+export function readReceipt(signed, home, names, confirmed, now = nowSecs()) {
+  const read = readJws(signed, TYP.receipt), key = home.jwks.keys.find((k) => k.kid === read.header.kid), c = read.claims;
+  need(key, "the receipt isn't signed by the offer's issuer");
+  checkJws(read, key);
+  need(originOf(c.iss) === home.origin, "the receipt is another issuer's");
+  for (const [k, v] of Object.entries(names)) need(c[k] === v, `the receipt is of another record (its ${k})`);
+  need(Number.isInteger(c.iat) && c.iat <= now + SKEW, "the receipt is dated in the future, or not at all");
+  need(c.iat >= confirmed, "the receipt is dated before the confirmation");
+  return c.iat;
 }
 /** When the vouching for `checked` was withdrawn (0: at an unknown time), or undefined. */
 export function revokedAt(checked, revoked) {
-  const at = [checked.agent && revoked.mandates.get(checked.agent.id), checked.passkey && revoked.passkeys.get(checked.passkey)].filter((t) => t !== undefined);
+  const at = [checked.agent && revoked.mandates.get(checked.agent.id), checked.passkey && revoked.passkeys.get(checked.passkey), revoked.keys.get(checked.signer)].filter((t) => t !== undefined);
   return at.length ? Math.min(...at) : undefined;
 }
 
@@ -145,7 +159,7 @@ export class Issuers {
   }
   async accept(signed, opts) {
     const c = await this.check(signed, { fresh: true, ...opts });
-    need(c.revokedAt === undefined, c.custody === "agent" ? "the agent's mandate was revoked" : "the passkey that signed it was removed");
+    need(c.revokedAt === undefined, c.custody === "agent" ? "the agent's mandate was revoked, or its person's key withdrawn" : "the key that signed it was withdrawn");
     return c;
   }
   /** How a record on `home` names a signer: `bob`, or `bob@other.example` for another server's. */
@@ -156,10 +170,13 @@ export class Issuers {
   /**
    * A task's whole record: offer, take, deliveries, confirmation. A step signed under something revoked later still
    * counts only if the poster confirmed it before the revocation: the agent's own date proves nothing, the poster's does.
+   * With the poster's server's `receipt`, its time is the one that counts, for the confirmation too; one that doesn't
+   * check out counts for nothing (`receiptProblem`). `fresh`: re-read every issuer's revocations first.
    */
-  async record(chain, now = nowSecs()) {
+  async record(chain, now = nowSecs(), { receipt, fresh = false } = {}) {
     need(chain.length >= 1 && chain.length <= 20, "not a task's record");
     const steps = [];
+    if (fresh) for (const o of new Set(chain.map((s) => originOf(peek(s).iss)))) await this.issuer(o, { fresh, now });
     for (const s of chain) steps.push({ hash: hash(s), ...(await this.check(s, { now })) });
     const [offer, ...rest] = steps, home = originOf(offer.issuer), t = offer.claims;
     need(t.kind === "job-offer" && !offer.agent && offer.account === t.buyer, "not a person's offer");
@@ -175,9 +192,15 @@ export class Issuers {
         s.delivery = deliveries.find((d) => d.hash === c.delivery); need(s.delivery, "a confirmation of no delivery here"); done = s;
       } else throw new Error("a step that isn't part of a task");
     }
-    const holds = (s) => s.revokedAt === undefined || (done && done.claims.iat < s.revokedAt);
+    let receiptAt, receiptProblem;
+    if (receipt) try {
+      need(done, "nothing is confirmed yet");
+      receiptAt = readReceipt(receipt, await this.issuer(home, { now }), receiptNames(t.jti, terms, take.hash, done.delivery.hash, done.hash), done.claims.iat, now);
+    } catch (e) { receiptProblem = e.message; }
+    // Without a receipt nothing names the confirmation, so its own signer has to stand.
+    const holds = (s) => s.revokedAt === undefined || (receiptAt !== undefined ? receiptAt < s.revokedAt : Boolean(done) && s !== done && done.claims.iat < s.revokedAt);
     for (const s of [offer, take, done, done?.delivery].filter(Boolean)) need(holds(s), "a step it rests on was withdrawn before it was confirmed");
-    return { offer, terms, take, deliveries: deliveries.map((d) => ({ ...d, withdrawn: !holds(d) })), done, state: done ? "done" : deliveries.length ? "delivered" : take ? "taken" : "open" };
+    return { offer, terms, take, deliveries: deliveries.map((d) => ({ ...d, withdrawn: d.revokedAt !== undefined && !(d.hash === done?.delivery.hash) })), done, receiptAt, receiptProblem, state: done ? "done" : deliveries.length ? "delivered" : take ? "taken" : "open" };
   }
 }
 export { hash } from "./jose.js";

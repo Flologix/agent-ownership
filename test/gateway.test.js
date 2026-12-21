@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Gateway, init } from "../src/gateway.js";
 import { Key, b64, hash } from "../src/jose.js";
-import { Issuers, TYP } from "../src/verify.js";
+import { Issuers, TYP, peek } from "../src/verify.js";
 import { Device } from "./person.js";
 
 const A = "https://ada.example", B = "https://bob.example", STRANGER = "https://evil.example";
@@ -73,6 +73,31 @@ test("stopping an agent later doesn't spoil finished work, but unconfirmed work 
   const other = world(t), task2 = await taken(other); await other.bob.deliver(A, task2, "done", [], "claude-code"); other.clock.t += 5; other.bob.revoke(other.bob.s.mandates[0].id); other.clock.t += 400;
   await assert.rejects(other.ada.proposeConfirm(task2, hash(steps(other).at(-1))), /no such delivery/); assert.equal((await other.ada.posted())[0].deliveries[0].withdrawn, true);
   assert.equal((await w.yes(w.ada, ask)).state, "approved"); w.clock.t += 60; w.bob.revoke(w.bob.s.mandates[0].id); assert.equal((await later()).state, "done");
+});
+test("a confirmed task has its poster's server's receipt, and no later withdrawal by either side undoes it", async (t) => {
+  const w = world(t), task = await taken(w); await w.bob.deliver(A, task, "done", [], "claude-code");
+  const check = (receipt, chain = steps(w)) => new Issuers([A, B], { get: w.get }).record(chain, w.clock.t, { receipt });
+  assert.equal((await w.yes(w.ada, await w.ada.proposeConfirm(task, hash(steps(w).at(-1))))).state, "approved");
+  const { receipt } = w.ada.s.posted[0], at = w.clock.t, names = peek(receipt); assert.equal((await check(receipt)).receiptAt, at); assert.equal((await w.ada.posted())[0].receipt, at);
+  const gone = (when) => { w.bob.s.mandates[0].revoked = when; w.ada.s.passkeys[0].revoked = when; }; w.clock.t += 600;
+  gone(at + 1); assert.equal((await check(receipt)).state, "done"); await assert.rejects(check(), /withdrawn/, "without it, the poster's removed passkey takes the confirmation");
+  const by = (key, change = {}, typ = TYP.receipt) => key.sign(typ, { ...names, ...change });
+  const bad = { "the taker's server's": by(w.bob.key), "in the taker's server's name": by(w.bob.key, { iss: B }), "another issuer's name": by(w.ada.key, { iss: B }), "another job's": by(w.ada.key, { job: "0".repeat(16) }),
+    "another confirmation's": by(w.ada.key, { done: "x" }), "other terms'": by(w.ada.key, { terms: "x" }), "the future's": by(w.ada.key, { iat: w.clock.t + 301 }), "before the confirmation": by(w.ada.key, { iat: at - 1 }), "another document": by(w.ada.key, {}, TYP.revocations) };
+  for (const [what, r] of Object.entries(bad)) await assert.rejects(check(r), /withdrawn/, what);
+  gone(at); await assert.rejects(check(receipt), /withdrawn/, "that second"); gone(at - 1); await assert.rejects(check(receipt), /withdrawn/, "before it"); gone(undefined);
+  for (const [what, r] of Object.entries(bad)) { const c = await check(r); assert.ok(c.state === "done" && c.receiptAt === undefined && c.receiptProblem, what); }
+  await assert.rejects(check(receipt, steps(w).toSpliced(2, 1)), /no delivery here/, "it doesn't mend a broken record");
+});
+test("work withdrawn a moment before it's confirmed gets neither a confirmation nor a receipt", async (t) => {
+  const w = world(t), task = await taken(w); await w.bob.deliver(A, task, "done", [], "claude-code");
+  const ask = await w.ada.proposeConfirm(task, hash(steps(w).at(-1))); w.bob.revoke(w.bob.s.mandates[0].id); // ada's copy of bob's list is seconds old
+  const r = await w.yes(w.ada, ask); assert.equal(r.state, "failed"); assert.match(r.why, /withdrawn/); assert.equal(w.ada.s.posted[0].receipt, undefined); assert.equal(steps(w).length, 3);
+});
+test("a blocked account's key is refused, whatever it signs", async (t) => {
+  const w = world(t), task = await taken(w), was = w.bob.revocations.bind(w.bob), kid = w.bob.passkey().jwk.kid;
+  w.bob.revocations = () => { const { jws, ...doc } = was(); doc.keys = [{ kid, revoked_at: null }]; return { ...doc, jws: w.bob.key.sign(TYP.revocations, doc) }; };
+  await assert.rejects(w.bob.deliver(A, task, "x", [], "claude-code"), /withdrawn/);
 });
 test("a server that isn't trusted is refused and never contacted", async (t) => {
   const w = world(t, { [A]: [] }), { result: { task } } = await w.yes(w.ada, w.ada.proposeTask({ title: "x", brief: "y" }));

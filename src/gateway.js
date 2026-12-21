@@ -10,7 +10,7 @@ import { createPublicKey } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { Key, b64, hash, json, sha256, thumbprint, unb64 } from "./jose.js";
-import { Issuers, TYP, checkAssertion, checkSignatures, fetchJson, nowSecs, originOf, peek, readRevocations } from "./verify.js";
+import { Issuers, TYP, checkAssertion, checkSignatures, fetchJson, nowSecs, originOf, peek, readRevocations, receiptNames } from "./verify.js";
 
 export const EXTENSION = "https://flologixai.com/nebula/a2a/signed-statements/v1";
 const DAY = 86_400, FRESH = 600, MAX_SAID = 16_000, MAX_DELIVERIES = 5, MAX_BODY = 128 * 1024;
@@ -49,7 +49,7 @@ export class Gateway {
   // ---- What anyone can read
   revocations() {
     const now = this.now(), gone = (l, id) => l.filter((x) => x.revoked).map((x) => ({ [id]: x.id, revoked_at: x.revoked }));
-    const doc = { iss: this.origin, iat: now, next_update: now + 300, mandates: gone(this.s.mandates, "jti"), passkeys: gone(this.s.passkeys, "id") };
+    const doc = { iss: this.origin, iat: now, next_update: now + 300, mandates: gone(this.s.mandates, "jti"), passkeys: gone(this.s.passkeys, "id"), keys: [] };
     return { ...doc, jws: this.key.sign(TYP.revocations, doc) };
   }
   card() {
@@ -120,7 +120,14 @@ export class Gateway {
     }
     if (a.what === "mandate") { this.s.mandates.push({ ...a.more, mandate: signed, until: a.claims.exp }); return; }
     if (a.what === "offer") { this.s.posted.push({ id: a.claims.jti, offer: signed, steps: [], seen: [], at: this.now() }); return { task: a.claims.jti }; }
-    if (a.what === "confirm") { const p = this.s.posted.find((x) => x.id === a.claims.job); need(!p.steps.some((s) => peek(s).kind === "job-done"), "confirmed already"); await this.issuers.record([p.offer, ...p.steps, signed], this.now()); p.steps.push(signed); }
+    if (a.what === "confirm") { const p = this.s.posted.find((x) => x.id === a.claims.job); return this.confirmed(p, signed); }
+  }
+  /** The person's confirmation, kept in one write with this gateway's receipt for the whole record (SPEC.md, 6), checked with every issuer's list read now. */
+  async confirmed(p, signed) {
+    const now = this.now(), before = p.steps.length, chain = [p.offer, ...p.steps, signed]; need(!p.steps.some((s) => peek(s).kind === "job-done"), "confirmed already");
+    const r = await this.issuers.record(chain, now, { fresh: true }), names = receiptNames(p.id, r.terms, r.take.hash, r.done.delivery.hash, r.done.hash);
+    const receipt = this.key.sign(TYP.receipt, { ...names, iss: this.origin, iat: now }), sure = await this.issuers.record(chain, now, { receipt }); need(sure.receiptAt === now, sure.receiptProblem);
+    need(p.steps.length === before, "it changed meanwhile: look again"); p.steps.push(signed); p.receipt = receipt; this.save();
   }
   /** The person says stop: at once here, and published for everyone else. No passkey needed to stop something. */
   revoke(id) { const m = this.s.mandates.find((x) => x.id === id && !x.revoked); need(m, "no such permission"); m.revoked = this.now(); delete m.key; this.save(); return {}; }
@@ -177,8 +184,8 @@ export class Gateway {
   }
   async posted() {
     return Promise.all(this.s.posted.map(async (p) => {
-      const r = await this.issuers.record([p.offer, ...p.steps], this.now()).catch((e) => ({ problem: e.message })), who = (s) => s && { account: s.party, name: plain(s.name, 80), server: originOf(s.issuer), signed_with: s.custody, agent: s.agent && { ...s.agent, label: plain(s.agent.label, 80), harness: plain(s.agent.harness, 40) } };
-      return { task: p.id, title: peek(p.offer).title, state: r.state, problem: r.problem, taken_by: who(r.take), deliveries: r.deliveries?.map((d) => ({ delivery: d.hash, withdrawn: d.withdrawn, by: who(d), said: plain(d.claims.said, MAX_SAID), links: d.claims.links })) };
+      const r = await this.issuers.record([p.offer, ...p.steps], this.now(), { receipt: p.receipt }).catch((e) => ({ problem: e.message })), who = (s) => s && { account: s.party, name: plain(s.name, 80), server: originOf(s.issuer), signed_with: s.custody, agent: s.agent && { ...s.agent, label: plain(s.agent.label, 80), harness: plain(s.agent.harness, 40) } };
+      return { task: p.id, title: peek(p.offer).title, state: r.state, receipt: r.receiptAt, problem: r.problem, taken_by: who(r.take), deliveries: r.deliveries?.map((d) => ({ delivery: d.hash, withdrawn: d.withdrawn, by: who(d), said: plain(d.claims.said, MAX_SAID), links: d.claims.links })) };
     }));
   }
   async proposeConfirm(task, delivery) {
