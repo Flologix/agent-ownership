@@ -70,8 +70,9 @@ who.agent;    // which agent signed, until when, and how the person approved it
 
 - A signature shows who signed. It doesn't show that they mean well, or that the work is good.
 - A server vouches for its own accounts. Trusting a server means trusting how it does that.
-- The gateway's keys are files only your user can read. An agent running as your user, with access to your files, could
-  read them. Run the gateway as another user, or on another machine, if you don't trust the agent that far.
+- The gateway's keys are in `gateway.json`, which only your user can read. An agent running as your user, with access to
+  your files, could read them too. If you don't trust the agent that far, run the gateway as another user (or on another
+  machine) and let the agent's user read only `agent.json`, which holds the token and the port but no key.
 - The agent's kind (`claude-code`) is what the client calls itself. It isn't proof of which model did the work.
 - No payments, and no way to report abuse yet.
 

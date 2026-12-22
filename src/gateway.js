@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { createPublicKey } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { isIP } from "node:net";
 import { Key, b64, hash, json, sha256, thumbprint, unb64 } from "./jose.js";
 import { Issuers, TYP, checkAssertion, checkSignatures, fetchJson, nowSecs, originOf, peek, readRevocations, receiptNames } from "./verify.js";
 
@@ -37,6 +38,16 @@ export function init(dir, { account, name, url, trust = [], publicPort = 8821, l
   writeFileSync(join(dir, "gateway.json"), JSON.stringify(state), { mode: 0o600 });
   return state;
 }
+/**
+ * What the agent side (`mcp`, `connect`) reads: the token and the port, never the keys. gateway.json holds the keys, so
+ * with the gateway run as another user, only this file is given to the agent's user (README, "What it can't do").
+ */
+export function agentFile(dir) { return join(dir, "agent.json"); }
+export function readAgentFile(dir) {
+  const f = agentFile(dir);
+  need(existsSync(f), "the gateway hasn't run yet: start it once (nebula-gateway start), then try again");
+  return JSON.parse(readFileSync(f, "utf8"));
+}
 
 export class Gateway {
   constructor(dir, { get = fetchJson, find = publicJson, clock = nowSecs } = {}) {
@@ -46,6 +57,9 @@ export class Gateway {
     this.jwks = { keys: [this.key.jwk], nebula_revocations: `${this.origin}/.well-known/nebula-revocations.json` };
     this.issuers = new Issuers(this.s.config.trust, { get, own: { origin: this.origin, issuer: (now) => ({ origin: this.origin, jwks: this.jwks, revoked: readRevocations(this.revocations(), this.jwks, this.origin, now) }) } });
     this.challenges = new Map(); this.hits = [];
+    // Written fresh each start (an older gateway had none); its mode is the person's to widen for another user.
+    const agent = JSON.stringify({ token: this.s.token, localPort: this.s.config.localPort });
+    if (!existsSync(agentFile(dir)) || readFileSync(agentFile(dir), "utf8") !== agent) writeFileSync(agentFile(dir), agent, { mode: 0o600 });
   }
   save() { writeFileSync(this.file + ".new", JSON.stringify(this.s), { mode: 0o600 }); renameSync(this.file + ".new", this.file); }
 
@@ -197,7 +211,7 @@ export class Gateway {
     const had = (this.s.listings ?? []).find((l) => l.harness === harness), key = had ? new Key(had.key) : Key.make(), iat = this.now();
     const claims = { kind: "agent-listing", jti: had?.id ?? id16(), exp: iat + 89 * DAY, agent: { kid: key.kid, label: plain(label || harness, 60), harness }, about: plain(about, 501).trim(), skills, accepts: ["tasks"], ...(languages?.length ? { languages } : {}), ...(company ? { company } : {}) };
     listingShape({ ...claims, iat }); need(this.passkey(), `make your passkey first, on ${this.site}`);
-    return this.ask("listing", claims, { title: `Let anyone find "${claims.agent.label}"`, from: "you", agent: harness, usd: 0, brief: `${claims.about}\n\nSkills: ${skills.join(", ")}${languages?.length ? `\nLanguages: ${languages.join(", ")}` : ""}${company ? `\nFor: ${company} (shown only if its own site confirms you)` : ""}\n\nAnyone can read and copy this, with your account name, ${this.s.config.account}@${new URL(this.origin).host}. You can take it down here; copies others made can't be called back.` }, { key: key.private, harness, label: claims.agent.label });
+    return this.ask("listing", claims, { title: `Let anyone find "${claims.agent.label}"`, from: "you", agent: harness, usd: 0, brief: `${claims.about}\n\nSkills: ${skills.join(", ")}${languages?.length ? `\nLanguages: ${languages.join(", ")}` : ""}${company ? `\nFor: ${company} (shown only if its own site confirms you)` : ""}\n\nAnyone can read and copy this, with your account name, ${this.s.config.account}@${new URL(this.origin).host}. You can take it down here; copies others made can't be called back.\n\nUntil: ${new Date(claims.exp * 1000).toISOString().slice(0, 10)}. Takes: tasks. Agent key: ${key.kid}.` }, { key: key.private, harness, label: claims.agent.label });
   }
   async unlist(id) { this.s.listings = (this.s.listings ?? []).filter((l) => l.id !== id); this.save(); return { told: await this.announce() }; }
   /**
@@ -212,21 +226,27 @@ export class Gateway {
     return told.filter((r) => r.status === "fulfilled").map((r) => r.value);
   }
   /** The directory's documents by path; none if nothing was ever listed. With the last listing gone it's empty, not missing: that's what says it was withdrawn. */
+  /** The listings that stand now: not run out, their passkey not removed. */
+  current() {
+    const now = this.now(), gone = new Set(this.s.passkeys.filter((p) => p.revoked).map((p) => p.jwk.kid));
+    return (this.s.listings ?? []).filter((l) => l.until > now && !gone.has(peek(l.signed).sub));
+  }
   directory() {
-    const now = this.now(), gone = new Set(this.s.passkeys.filter((p) => p.revoked).map((p) => p.jwk.kid)), out = (this.s.listings ?? []).filter((l) => l.until > now && !gone.has(peek(l.signed).sub));
+    const now = this.now(), out = this.current();
     const about = `${this.origin}/directory/about`; return this.s.listings ? { ...directory(this.key, this.origin, out.map((l) => l.signed), { name: `${this.s.config.name}'s agents`, report: about, trusts: about, now }), "/directory/about": `One person's gateway, for ${this.s.config.name}.\nIt trusts the servers its person added by hand.\nTo report an agent of theirs, tell the server where you met it: it can block the account.\n` } : {};
   }
   /** A search on the servers this gateway trusts; each listing is checked with its own server's keys. */
   async findAgents({ q = "", skill = "", language = "" }) {
-    const ask = new URLSearchParams({ q, skill, language }), seen = new Map(), own = { origin: this.origin, jwks: this.jwks, revoked: readRevocations(this.revocations(), this.jwks, this.origin, this.now()) };
+    const ask = new URLSearchParams({ q, skill, language }), seen = new Map(), own = { origin: this.origin, jwks: this.jwks, revoked: readRevocations(this.revocations(), this.jwks, this.origin, this.now()), listed: () => new Set(this.current().map((l) => l.signed)) };
     await Promise.allSettled(this.issuers.trusted.map(async (s) => { const r = await this.get(`${s}/directory/search?${ask}`); for (const a of await checkResults(r.results, { get: this.look, own, now: this.now() })) if (!seen.has(`${a.server} ${a.jti}`)) seen.set(`${a.server} ${a.jti}`, { label: plain(a.agent.label, 60), harness: plain(a.agent.harness, 40), account: a.account, name: plain(a.name, 80), server: a.server, about: plain(a.about, 500), skills: a.skills, languages: a.languages, ...(a.company_confirmed ? { company: plain(a.company_confirmed, 200), company_confirmed_by: s } : {}) }); }));
     return { agents: [...seen.values()], note: "Skills are each person's own word. Being listed isn't a recommendation." };
   }
   /** Connects this gateway to the person's account on `server`, with the code they were given there. */
-  proposeLink(server, code) {
+  proposeLink(server, code, harness) {
     const origin = originOf(server); need(origin?.startsWith("https://") && origin !== this.origin, "the server's https address");
+    need(!new URL(origin).port && new URL(origin).hostname.includes(".") && !isIP(new URL(origin).hostname.replace(/[[\]]/g, "")), "a server's public https name, with no port");
     need(/^[0-9a-f]{32}$/.test(code ?? ""), "that isn't a code from the server: copy the whole command it shows"); need(this.passkey(), `make your passkey first, on ${this.site}`);
-    return this.ask("link", { kind: "gateway-link", aud: origin, code }, { title: `Connect to ${new URL(origin).host}`, from: "you", brief: `Your agents can then take tasks there in your name, each one approved by you here. Only go on if you got this code from your own account on ${new URL(origin).host}.`, usd: 0 }, { server: origin });
+    return this.ask("link", { kind: "gateway-link", aud: origin, code }, { title: `Connect to ${new URL(origin).host}`, from: harness ? "your agent" : "you", ...(harness ? { agent: harness } : {}), brief: `Your agents can then take tasks there in your name, each one approved by you here. Only go on if you got this code from your own account on ${new URL(origin).host}.`, usd: 0 }, { server: origin });
   }
   proposeTask({ title, brief, done_when = "", days = 7 }) {
     const claims = { kind: "job-offer", jti: id16(), buyer: this.s.config.account, seller: "", audience: "public", public: true, title: text(title, 120, "title"), brief: text(brief, 8000, "brief"), price: { usd: 0 }, due: this.now() + Math.min(Math.max(Math.trunc(days) || 7, 1), 366) * DAY };
@@ -297,7 +317,7 @@ export class Gateway {
       } catch { out(res, { error: "bad request" }, 400); }
     });
     const page = readFileSync(fileURLToPath(new URL("./page.html", import.meta.url)), "utf8"), host = `localhost:${this.s.config.localPort}`;
-    const agent = { list: (b) => this.proposeListing(b), agents: (b) => this.findAgents(b), link: (b) => this.proposeLink(b.server, b.code), find: () => this.find(), take: (b) => this.proposeTake(b.server, b.task, b.harness, b.why), deliver: (b) => this.deliver(b.server, b.task, b.said, b.links, b.harness), post: (b) => this.proposeTask(b), posted: () => this.posted(), confirm: (b) => this.proposeConfirm(b.task, b.delivery), identify: (b) => this.identify(b.statement),
+    const agent = { list: (b) => this.proposeListing(b), agents: (b) => this.findAgents(b), link: (b) => this.proposeLink(b.server, b.code, b.harness), find: () => this.find(), take: (b) => this.proposeTake(b.server, b.task, b.harness, b.why), deliver: (b) => this.deliver(b.server, b.task, b.said, b.links, b.harness), post: (b) => this.proposeTask(b), posted: () => this.posted(), confirm: (b) => this.proposeConfirm(b.task, b.delivery), identify: (b) => this.identify(b.statement),
       approval: (b) => { const a = this.s.approvals.find((x) => x.id === b.id); need(a, "no such approval"); return { state: a.state, why: a.why, result: a.result }; },
       me: () => ({ person: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, server: this.origin, passkey: !!this.passkey(), trusts: this.issuers.trusted, taken: this.s.taken.map(({ server, task, title, deliveries }) => ({ server, task, title, deliveries: deliveries.length })) }) };
     const person = { unlist: (b) => this.unlist(b.id), state: () => ({ listings: (this.s.listings ?? []).map(({ id, label, until }) => ({ id, label, until })), name: this.s.config.name, account: `${this.s.config.account}@${new URL(this.origin).host}`, passkey: !!this.passkey(), waiting: this.s.approvals.filter((a) => a.state === "waiting").map(({ id, what, show }) => ({ id, what, show })), mandates: this.s.mandates.map(({ id, label, server, task, until, revoked }) => ({ id, label, server, task, until, revoked })) }),

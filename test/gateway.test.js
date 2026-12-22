@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Gateway, init } from "../src/gateway.js";
+import { serve } from "../src/mcp.js";
 import { Key, b64, hash } from "../src/jose.js";
 import { Issuers, TYP, peek } from "../src/verify.js";
 import { Device } from "./person.js";
@@ -71,6 +72,28 @@ test("a server that missed an announcement is told again, and one that heard it 
   w.net[STRANGER] = { down: true }; assert.deepEqual(await w.bob.announce([A, STRANGER], [20, 20]), [A]); w.net[STRANGER].down = false;
   await wait(200); assert.deepEqual(calls(), [A, STRANGER, STRANGER].map((o) => `${o}/directory/servers`));
   w.net[STRANGER].down = true; await w.bob.announce([STRANGER], [20]); await wait(200); assert.equal(calls().length, 5, "and not for ever");
+});
+test("an index can't bring back a withdrawn listing, or put a company on one that names another", async (t) => {
+  const w = world(t), r = await w.yes(w.bob, w.bob.proposeListing(listing)), signed = w.bob.s.listings[0].signed;
+  const found = (company) => checkResults([{ server: B, listing: signed, company }], { get: w.get, now: w.clock.t });
+  assert.equal((await found()).length, 1);
+  assert.equal((await found("google.com"))[0].company_confirmed, undefined, "a company the listing doesn't name");
+  await w.bob.unlist(r.result.listed); assert.equal((await found()).length, 0, "not in its server's directory now");
+});
+test("the agent side reads a file without the keys, and a bad line doesn't stop it", async (t) => {
+  const w = world(t), a = JSON.parse(readFileSync(join(w.bob.dir, "agent.json"), "utf8"));
+  assert.deepEqual(Object.keys(a).sort(), ["localPort", "token"]); assert.equal(statSync(join(w.bob.dir, "agent.json")).mode & 0o777, 0o600);
+  assert.ok(!JSON.stringify(a).includes(w.bob.s.issuer.d ?? "no-such-key"), "no private key in it");
+  const { PassThrough } = await import("node:stream"), input = new PassThrough(), output = new PassThrough(), said = [];
+  output.on("data", (d) => said.push(String(d))); serve(w.bob.dir, { input, output });
+  input.write("null\n42\n\"x\"\n" + JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n"); await new Promise((r) => setTimeout(r, 50));
+  assert.equal(said.length, 1); assert.match(said[0], /find_agents/);
+});
+test("a link the agent asked for says so, and only a public name can be linked", async (t) => {
+  const w = world(t), code = "0123456789abcdef0123456789abcdef";
+  for (const bad of ["https://127.0.0.1", "https://localhost", "https://ada.example:8443", "https://[::1]"]) assert.throws(() => w.bob.proposeLink(bad, code), /public|address/);
+  const a = w.bob.proposeLink(A, code, "claude-code"), shown = w.bob.s.approvals.find((x) => x.id === a.approval).show;
+  assert.equal(shown.from, "your agent"); assert.equal(shown.agent, "claude-code");
 });
 test("a listing that isn't the person's own, or was changed, isn't shown", async (t) => {
   const w = world(t); await w.yes(w.bob, w.bob.proposeListing(listing)); const good = w.bob.s.listings[0].signed, check = async (l) => (await checkResults([{ server: B, listing: l }], { get: w.get, now: w.clock.t })).length;

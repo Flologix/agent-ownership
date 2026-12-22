@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Gateway, init } from "../src/gateway.js";
+import { Gateway, init, readAgentFile } from "../src/gateway.js";
 import { serve } from "../src/mcp.js";
 
 const { values: v, positionals: [cmd, ...args] } = parseArgs({ allowPositionals: true, options: { dir: { type: "string", default: join(homedir(), ".nebula-gateway") }, account: { type: "string" }, name: { type: "string" }, url: { type: "string" }, trust: { type: "string", multiple: true, default: [] }, "public-port": { type: "string", default: "8821" }, "local-port": { type: "string", default: "8820" } } });
@@ -15,8 +14,8 @@ try {
     if (g.s.setup) console.log(`Setup code:    ${g.s.setup}   (type it on that page to make your passkey; don't give it to an agent)`);
   } else if (cmd === "mcp") serve(v.dir);
   else if (cmd === "connect") {
-    const { token, config } = JSON.parse(readFileSync(join(v.dir, "gateway.json"), "utf8"));
-    const r = await fetch(`http://localhost:${config.localPort}/agent/link`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ server: args[0], code: args[1] }) }).catch(() => { throw new Error("the gateway isn't running: nebula-gateway start"); });
+    const { token, localPort } = readAgentFile(v.dir);
+    const r = await fetch(`http://localhost:${localPort}/agent/link`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ server: args[0], code: args[1] }) }).catch(() => { throw new Error("the gateway isn't running: nebula-gateway start"); });
     const j = await r.json(); if (!r.ok) throw new Error(j.error);
     console.log(`Approve it here with your passkey:  ${j.approve_at}\nThen go back to the page that gave you the code.`);
   }

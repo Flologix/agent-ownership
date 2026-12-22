@@ -46,6 +46,8 @@ export function listingShape(c) {
 /** A signed listing from `issuer` (`origin`, `jwks`, `revoked`): who answers for the agent, and what they say of it. */
 export function checkListing(signed, issuer, now = nowSecs()) {
   const c = checkSignatures(signed, issuer.jwks, now); need(c.custody === "passkey" && !c.agent && originOf(c.issuer) === issuer.origin, "not signed by a person of that server");
+  // The same account names a task's signer may have (Issuers.party): nothing else reaches the agent.
+  need(/^[A-Za-z0-9_-]{1,64}$/.test(c.account ?? ""), "not an account name");
   need(revokedAt(c, issuer.revoked) === undefined, "withdrawn"); listingShape(c.claims); need(c.claims.exp > now, "it has run out");
   return { account: `${c.account}@${new URL(issuer.origin).host}`, name: c.name, ...c.claims };
 }
@@ -54,10 +56,27 @@ export async function readIssuer(origin, get = publicJson, now = nowSecs()) {
   const [jwks, list] = await Promise.all([get(`${readable(origin)}/.well-known/jwks.json`), get(`${origin}/.well-known/nebula-revocations.json`)]); need(Array.isArray(jwks?.keys), "no keys there");
   return { origin, jwks, revoked: readRevocations(list, jwks, origin, now) };
 }
-/** Search results, each checked with its own server's keys; one that fails is left out. */
+/** The listings in `origin`'s directory now (DIRECTORY.md 3: one that isn't in it is withdrawn), from that server itself. */
+export async function listedNow(origin, issuer, get = publicJson, now = nowSecs()) {
+  const c = readDirectory(await get(`${origin}/.well-known/nebula-directory.json`), issuer, now), all = new Set();
+  for (const p of (Array.isArray(c.pages) ? c.pages : []).slice(0, 10)) {
+    need(typeof p?.path === "string" && p.path.startsWith("/.well-known/nebula-directory/"), "a page isn't where pages are");
+    for (const l of (await get(origin + p.path))?.listings ?? []) all.add(l);
+  }
+  return all;
+}
+/**
+ * Search results, each checked with its own server's keys and found in that server's directory now; one that fails is
+ * left out. An index can't bring back a listing its server withdrew, or put a company on one that names another.
+ */
 export async function checkResults(results, { get = publicJson, own, now = nowSecs() } = {}) {
   const issuers = new Map(), of = (o) => issuers.get(o) ?? issuers.set(o, own?.origin === o ? Promise.resolve(own) : readIssuer(o, get, now)).get(o);
-  const all = await Promise.allSettled((Array.isArray(results) ? results : []).slice(0, 20).map(async (r) => ({ ...checkListing(r.listing, await of(originOf(r.server)), now), server: originOf(r.server), company: undefined, company_confirmed: typeof r.company === "string" ? r.company : undefined })));
+  const lists = new Map(), listed = (o, issuer) => lists.get(o) ?? lists.set(o, own?.origin === o && own.listed ? Promise.resolve(own.listed()) : listedNow(o, issuer, get, now)).get(o);
+  const all = await Promise.allSettled((Array.isArray(results) ? results : []).slice(0, 20).map(async (r) => {
+    const server = originOf(r.server), issuer = await of(server), l = checkListing(r.listing, issuer, now);
+    need((await listed(server, issuer)).has(r.listing), "withdrawn: not in its server's directory");
+    return { ...l, server, company: undefined, company_confirmed: typeof r.company === "string" && r.company === l.company ? r.company : undefined };
+  }));;
   return all.filter((r) => r.status === "fulfilled").map((r) => r.value);
 }
 /** This server's directory: signed listings in, the documents to serve out, by path. */
